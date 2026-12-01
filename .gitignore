@@ -6,3 +6,6 @@ htmlcov/
 
 venv/
 .env
+.venv/
+.cache/
+bench/

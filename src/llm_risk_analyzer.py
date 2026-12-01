@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -559,22 +560,55 @@ def analyze_risks(
     include_not_risk=False,
     max_retries=3,
     retry_delay=10,
+    concurrency=4,
+    cache=None,
+    min_count=1,
+    call_fn=None,
+    progress=print,
 ):
+    """Classify every phrase, running up to `concurrency` LLM batches at once.
+
+    Phrases already in `cache` (a RiskCache) are not sent again, and each
+    finished batch is cached straight away, so an interrupted run resumes
+    where it stopped. `call_fn` lets tests swap in a fake model.
+    """
     load_env_file()
     model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    all_risks = []
+    call_fn = call_fn or call_gemini_for_chunk
 
-    for chunk_number, chunk in enumerate(chunk_items(analytics, chunk_size), start=1):
-        print(f"Analyzing risk chunk {chunk_number} ({len(chunk)} items)")
-        chunk_risks = call_gemini_for_chunk(
-            chunk,
-            model=model,
-            max_retries=max_retries,
-            retry_delay=retry_delay,
-        )
-        all_risks.extend(validate_and_repair_risk_items(chunk_risks, chunk))
+    items = [item for item in analytics if int(item["count"]) >= min_count]
+    results = [None] * len(items)
+    if cache is not None:
+        for index, cached in cache.get_many(items).items():
+            results[index] = cached
 
-    if not include_not_risk:
-        all_risks = [item for item in all_risks if item["is_risk"]]
+    pending = [index for index, result in enumerate(results) if result is None]
+    batches = [pending[start:start + chunk_size] for start in range(0, len(pending), chunk_size)]
+    progress(
+        f"{len(items)} phrases: {len(items) - len(pending)} cached, "
+        f"{len(pending)} to classify in {len(batches)} batch(es), concurrency {concurrency}"
+    )
 
-    return sort_risks(all_risks)
+    def classify(indexes):
+        chunk = [items[index] for index in indexes]
+        raw = call_fn(chunk, model=model, max_retries=max_retries, retry_delay=retry_delay)
+        return indexes, validate_and_repair_risk_items(raw, chunk)
+
+    if batches:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            futures = [pool.submit(classify, batch) for batch in batches]
+            try:
+                for done, future in enumerate(as_completed(futures), start=1):
+                    indexes, repaired = future.result()
+                    for index, result in zip(indexes, repaired):
+                        results[index] = result
+                    if cache is not None:
+                        cache.put_many(repaired)  # main thread only: SQLite stays single-writer
+                    progress(f"batch {done}/{len(batches)} done")
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
+    risks = results if include_not_risk else [item for item in results if item["is_risk"]]
+    return sort_risks(risks)
